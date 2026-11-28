@@ -44,10 +44,13 @@ class OverfitViViTCTCConfig:
     # Validation loss is supposed to get worse as the model memorises, so early
     # stopping would cut the run short at exactly the wrong moment.
     early_stopping_patience = 10 ** 6
+    # Metrics are on train and every 5 epochs, which a decoded score cannot
+    # select from. Nothing is selected here anyway: evaluate last_checkpoint.pth.
+    selection_metric = 'val_loss'
 
     # Paths
-    csv_path = "/kaggle/input/bornil-bdsl-video-dataset/video_data.csv"
-    chunk_base_path = "/kaggle/input/bornil-bdsl-video-dataset"
+    csv_path = "/kaggle/input/datasets/tashfi04/bornil-bdsl-video-dataset/video_data.csv"
+    chunk_base_path = "/kaggle/input/datasets/tashfi04/bornil-bdsl-video-dataset"
 
     # Written outside the repo so re-cloning does not delete the checkpoints.
     # Kaggle still discards this when a session ends unless the version is saved.
@@ -63,7 +66,10 @@ class OverfitViViTCTCConfig:
     frame_size = (160, 160)
     num_frames = 80
     compressed_frames = 64
-    sampling_strategy = "strategic"
+    # How they are reduced: "pick" takes evenly spaced real frames, "average"
+    # blends neighbouring frames with a trainable conv
+    temporal_reduction = "pick"
+    sampling_strategy = "uniform"
     sampling_segments = 6
 
     gradient_checkpointing = True
@@ -88,6 +94,26 @@ class CombinedConfig:
         # Set overfit-specific output directory
         self.model_output_dir = os.path.join(self.output_dir, self.model_type)
         os.makedirs(self.model_output_dir, exist_ok=True)
+
+def use_subset_cache(config, csv_path):
+    """Run the check on the subset's clips, reading the subset's frame cache.
+
+    Decoding video is the slow part of the check, and the subset's frames are
+    already cached. A cache only serves a config with its own frame size, so
+    the size and the frames read per clip come from the subset config. The
+    200 training and 40 val clips are then drawn from the subset's splits.
+    Outputs go to their own directory: a checkpoint from the 160-pixel check
+    must never be resumed at 224 pixels.
+    """
+    from configs.subset_vivit_ctc_config import SubsetViViTCTCConfig as subset
+
+    config.csv_path = csv_path
+    config.cached_frames_path = subset.cached_frames_path
+    config.frame_size = subset.frame_size
+    config.num_frames = subset.num_frames
+    config.model_type = OverfitViViTCTCConfig.model_type + "_subset"
+    config.model_output_dir = os.path.join(config.output_dir, config.model_type)
+    os.makedirs(config.model_output_dir, exist_ok=True)
 
 # Global config instance
 config = CombinedConfig()

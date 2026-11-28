@@ -7,6 +7,7 @@ def print_run_summary(config, title):
     print(f"=== {title} ===")
     print(f"Model type: {getattr(config, 'model_type', 'unknown')}")
     print(f"Device: {config.device}")
+    print(f"Dataset CSV: {config.csv_path}")
 
     print(f"Batch size: {config.batch_size}")
     print(f"Gradient accumulation steps: {config.gradient_accumulation_steps}")
@@ -16,18 +17,29 @@ def print_run_summary(config, title):
 
     print(f"Frames read per video: {config.num_frames}")
     print(f"Frame size: {config.frame_size}")
-    print(f"Sampling: {config.sampling_strategy} ({config.sampling_segments} segments)")
+    print(f"Frame fit: {getattr(config, 'frame_fit', 'stretch_smooth')}")
+    print(f"Sampling: {config.sampling_strategy}")
 
     # ViViT compresses the frames it reads, which fixes the CTC time axis
     compressed = getattr(config, 'compressed_frames', None)
     if compressed is not None:
-        print(f"Compressed to: {compressed} frames")
+        print(f"Reduced to: {compressed} frames ({getattr(config, 'temporal_reduction', 'pick')})")
 
     tokenization = getattr(config, 'tokenization_type', 'character')
     print(f"Tokenization: {tokenization}")
     if tokenization == 'bpe':
         print(f"  BPE vocab size: {config.bpe_vocab_size}")
         print(f"  Max BPE tokens: {config.max_bpe_tokens} (longer sentences are dropped)")
+
+    print(f"Best checkpoint and early stopping: val {getattr(config, 'selection_metric', 'val_loss')}, "
+          f"patience {config.early_stopping_patience} epochs after "
+          f"{getattr(config, 'warmup_epochs', 0)} warmup epochs")
+    if getattr(config, 'augment', False):
+        print(f"Augmentation: crop scale {config.augment_crop_scale}, ratio "
+              f"{config.augment_crop_ratio}, brightness +-{config.augment_brightness}, "
+              f"contrast +-{config.augment_contrast}, time warp {config.augment_time_warp}")
+    else:
+        print("Augmentation: off")
 
     print(f"Mixed precision: {getattr(config, 'use_amp', False)}")
     print(f"Gradient checkpointing: {getattr(config, 'gradient_checkpointing', False)}")

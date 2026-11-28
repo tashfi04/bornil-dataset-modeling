@@ -3,6 +3,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import VivitModel
 
+from src.utils.input_scaling import check_input_scaling, scale_frames
+
+# Google's Scenic training config for this checkpoint zero-centres frames.
+# scripts/check_input_scaling.py compares the options on our own clips.
+DEFAULT_INPUT_SCALING = 'minus_one_one'
+
 
 def interpolate_position_grid(grid_pos, old_shape, new_shape):
     """Resize a flattened (time, height, width) position-embedding grid.
@@ -31,24 +37,40 @@ def interpolate_position_grid(grid_pos, old_shape, new_shape):
     return grid.permute(0, 2, 3, 4, 1).reshape(1, new_t * new_h * new_w, dim)
 
 
+TEMPORAL_REDUCTIONS = ('pick', 'average')
+DEFAULT_TEMPORAL_REDUCTION = 'pick'
+# What checkpoints from before the setting existed were trained with
+LEGACY_TEMPORAL_REDUCTION = 'average'
+
+
 class TemporalCompressor(nn.Module):
-    """Resamples a frame sequence to `target_frames`, in pixel space.
+    """Reduces a frame sequence to `target_frames`, in pixel space.
 
-    Compression happens before ViViT and keeps the 3-channel image format, so
-    ViViT's pretrained tubelet embedding still receives images. The depthwise
-    conv starts as an identity tap and the resampling is area-averaging, so at
-    initialization the output is exactly the temporal average pool of the input:
-    natural motion-blurred frames rather than noise. The conv then learns how to
-    weight neighbouring frames.
+    Reduction happens before ViViT and keeps the 3-channel image format, so
+    ViViT's pretrained tubelet embedding still receives images.
 
-    Clips shorter than target_frames are stretched rather than padded, and each
-    clip in a batch is resampled over its own real length, so the zero padding
-    added by collate_fn never enters the average.
+    - 'pick': evenly spaced real frames, one from the middle of each stretch of
+      the clip. ViViT was pretrained on single sharp frames, and on our clips
+      the pretrained model recognises signing better from these than from
+      averages (scripts/check_frame_blending.py). No trainable weights.
+    - 'average': a depthwise conv that starts as an identity tap, then area
+      averaging, so at initialization each output frame is the average of the
+      input frames it covers. Fast hand movements become double exposures.
+
+    Clips shorter than target_frames are stretched rather than padded ('pick'
+    repeats frames, 'average' interpolates), and each clip in a batch is
+    reduced over its own real length, so the zero padding added by collate_fn
+    never reaches ViViT.
     """
 
-    def __init__(self, target_frames, kernel_size=5, channels=3):
+    def __init__(self, target_frames, kernel_size=5, channels=3, mode='average'):
         super().__init__()
+        if mode not in TEMPORAL_REDUCTIONS:
+            raise ValueError(f"temporal_reduction must be one of {TEMPORAL_REDUCTIONS}, got {mode!r}")
         self.target_frames = target_frames
+        self.mode = mode
+        if mode == 'pick':
+            return
         self.temporal_conv = nn.Conv3d(
             channels, channels,
             kernel_size=(kernel_size, 1, 1),
@@ -59,6 +81,15 @@ class TemporalCompressor(nn.Module):
         with torch.no_grad():
             self.temporal_conv.weight.zero_()
             self.temporal_conv.weight[:, :, kernel_size // 2] = 1.0
+
+    def _pick(self, x):
+        """The real frame at the middle of each of target_frames equal stretches."""
+        length = x.size(2)
+        if length == self.target_frames:
+            return x
+        positions = torch.arange(self.target_frames, device=x.device)
+        index = ((positions + 0.5) * length / self.target_frames).long().clamp_(max=length - 1)
+        return x.index_select(2, index)
 
     def _resample(self, x):
         """Resample the time axis of one clip to exactly target_frames."""
@@ -80,20 +111,24 @@ class TemporalCompressor(nn.Module):
 
     def forward(self, x, video_lengths=None):
         # x: (B, C, T_in, H, W)
-        x = self.temporal_conv(x)
+        if self.mode == 'pick':
+            reduce = self._pick
+        else:
+            x = self.temporal_conv(x)
+            reduce = self._resample
 
-        # Batches are padded to their longest clip. Resampling across the padding
-        # would average blank frames into every output frame, so each clip is
-        # resampled over its own real length instead.
+        # Batches are padded to their longest clip. Reducing across the padding
+        # would bring blank frames into the output, so each clip is reduced
+        # over its own real length instead.
         if video_lengths is None:
-            return self._resample(x)
+            return reduce(x)
 
         lengths = [max(1, int(n)) for n in video_lengths.tolist()]
         if all(n == x.size(2) for n in lengths):
-            return self._resample(x)
+            return reduce(x)
 
         return torch.cat(
-            [self._resample(x[i:i + 1, :, :n]) for i, n in enumerate(lengths)],
+            [reduce(x[i:i + 1, :, :n]) for i, n in enumerate(lengths)],
             dim=0,
         )
 
@@ -102,7 +137,7 @@ class ViViT_CTC_HF(nn.Module):
     """Pretrained HuggingFace ViViT with a CTC head, for long sign-language clips.
 
     Pipeline: (B, C, T_in, H, W) raw frames
-      -> TemporalCompressor          T_in -> compressed_frames
+      -> TemporalCompressor          T_in -> compressed_frames (real frames picked)
       -> pretrained ViViT            position embeddings interpolated to our grid,
                                      optionally truncated to vivit_feature_layer
       -> mean-pool over spatial patches
@@ -121,6 +156,12 @@ class ViViT_CTC_HF(nn.Module):
         model_name = getattr(config, 'vivit_model_name', 'google/vivit-b-16x2-kinetics400')
         self.vivit = VivitModel.from_pretrained(model_name)
 
+        # Frames arrive as 0..1 and are rescaled to ViViT's pretraining range
+        # after the compressor. A plain attribute, so evaluation can set it to
+        # whatever a checkpoint was trained with.
+        self.input_scaling = check_input_scaling(
+            getattr(config, 'input_scaling', None) or DEFAULT_INPUT_SCALING)
+
         frame_h, frame_w = config.frame_size
         if frame_h != frame_w:
             raise ValueError(
@@ -130,7 +171,10 @@ class ViViT_CTC_HF(nn.Module):
         self.compressed_frames = getattr(
             config, 'compressed_frames', getattr(config, 'num_frames', 32)
         )
-        self.compressor = TemporalCompressor(self.compressed_frames)
+        self.temporal_reduction = (getattr(config, 'temporal_reduction', None)
+                                   or DEFAULT_TEMPORAL_REDUCTION)
+        self.compressor = TemporalCompressor(self.compressed_frames,
+                                             mode=self.temporal_reduction)
 
         t_patch, h_patch, w_patch = self.vivit.config.tubelet_size
         if self.compressed_frames % t_patch:
@@ -163,8 +207,9 @@ class ViViT_CTC_HF(nn.Module):
         self._truncate_vivit(getattr(config, 'vivit_feature_layer', None))
 
         if getattr(config, 'gradient_checkpointing', False):
-            # The compressor is trainable and sits before ViViT, so ViViT's
-            # activations are kept for backward even when its weights are frozen.
+            # An averaging compressor is trainable and sits before ViViT, so
+            # ViViT's activations are kept for backward even when its weights
+            # are frozen.
             try:
                 self.vivit.gradient_checkpointing_enable(
                     gradient_checkpointing_kwargs={'use_reentrant': False}
@@ -172,7 +217,7 @@ class ViViT_CTC_HF(nn.Module):
             except TypeError:
                 self.vivit.gradient_checkpointing_enable()
 
-        # The compressor and CTC head always stay trainable
+        # The compressor (when it has weights) and CTC head always stay trainable
         if getattr(config, 'freeze_backbone', True):
             for param in self.vivit.parameters():
                 param.requires_grad = False
@@ -244,8 +289,14 @@ class ViViT_CTC_HF(nn.Module):
         vconf.image_size = frame_size
         patch_embeddings = embeddings.patch_embeddings
         patch_embeddings.num_frames = self.compressed_frames
-        patch_embeddings.image_size = frame_size
         patch_embeddings.num_patches = new_t * new_h * new_w
+        # transformers 5 stores the size as (h, w) on both modules and checks
+        # every input against the copy on the embeddings; 4.x stores an int
+        for module in (patch_embeddings, embeddings):
+            if hasattr(module, 'image_size'):
+                module.image_size = ((frame_size, frame_size)
+                                     if isinstance(module.image_size, (tuple, list))
+                                     else frame_size)
 
     def _truncate_vivit(self, feature_layer):
         """Keep only the first `feature_layer` encoder layers.
@@ -259,12 +310,24 @@ class ViViT_CTC_HF(nn.Module):
         if feature_layer is None:
             return
 
-        total = len(self.vivit.encoder.layer)
+        # transformers 5 holds the layers on the model itself, 4.x on its encoder
+        if hasattr(self.vivit, 'layers'):
+            owner, attr = self.vivit, 'layers'
+        elif hasattr(self.vivit, 'encoder') and hasattr(self.vivit.encoder, 'layer'):
+            owner, attr = self.vivit.encoder, 'layer'
+        else:
+            raise RuntimeError(
+                "Cannot find the encoder layers on this transformers version's "
+                "VivitModel; cannot truncate to vivit_feature_layer."
+            )
+
+        layers = getattr(owner, attr)
+        total = len(layers)
         if not 1 <= feature_layer <= total:
             raise ValueError(
                 f"vivit_feature_layer must be between 1 and {total}, got {feature_layer}"
             )
-        self.vivit.encoder.layer = self.vivit.encoder.layer[:feature_layer]
+        setattr(owner, attr, layers[:feature_layer])
         self.vivit.config.num_hidden_layers = feature_layer
         self.vivit.layernorm = nn.Identity()
 
@@ -273,13 +336,14 @@ class ViViT_CTC_HF(nn.Module):
         """Number of CTC time steps emitted, identical for every sample."""
         return self.num_temporal
 
-    def pool_features(self, x, video_lengths=None):
-        """Per-step features before normalisation and the CTC head: (B, T, D)."""
-        # x: (B, C, T_in, H, W)
-        x = self.compressor(x, video_lengths)
+    def scale_input(self, x):
+        """Rescale compressed 0..1 frames, (B, C, T, H, W), for ViViT."""
+        return scale_frames(x, self.input_scaling, channel_dim=1)
 
+    def patch_features(self, compressed):
+        """ViViT features of reduced 0..1 frames, (B, C, T, H, W), as (B, Tt, S, D)."""
         # ViViT expects (B, T, C, H, W)
-        x = x.permute(0, 2, 1, 3, 4)
+        x = self.scale_input(compressed).permute(0, 2, 1, 3, 4)
 
         outputs = self.vivit(x)
         sequence_output = outputs.last_hidden_state  # (B, 1 + Tt*S, D)
@@ -295,10 +359,32 @@ class ViViT_CTC_HF(nn.Module):
                 f"ViViT returned {num_patches} patches, expected {expected} "
                 f"({self.num_temporal} temporal x {self.num_spatial} spatial)"
             )
-        patches = patches.view(batch_size, self.num_temporal, self.num_spatial, dim)
+        return patches.view(batch_size, self.num_temporal, self.num_spatial, dim)
+
+    def content_mask(self, compressed, tolerance=0.03):
+        """Which spatial patches show anything, as (B, S) booleans.
+
+        A patch counts as empty when it is one flat colour that does not change
+        between the first, middle and last frame: the grey bars added when a
+        frame is padded to a square, or a blown-out wall. `compressed` is the
+        reduced clip, (B, C, T, H, W) in 0..1; the order matches ViViT's patch
+        grid, height before width.
+        """
+        batch, channels, frames, height, width = compressed.shape
+        _, patch_h, patch_w = self.vivit.config.tubelet_size
+        sampled = compressed[:, :, [0, frames // 2, frames - 1]]
+        grid = sampled.reshape(batch, channels, 3, height // patch_h, patch_h,
+                               width // patch_w, patch_w)
+        spread = grid.amax(dim=(2, 4, 6)) - grid.amin(dim=(2, 4, 6))   # (B, C, Hp, Wp)
+        return (spread.amax(dim=1) >= tolerance).flatten(1)
+
+    def pool_features(self, x, video_lengths=None):
+        """Per-step features before normalisation and the CTC head: (B, T, D)."""
+        # x: (B, C, T_in, H, W), pixels in 0..1
+        compressed = self.compressor(x, video_lengths)
 
         # Pool away space so CTC runs over time alone
-        return patches.mean(dim=2)  # (B, Tt, D)
+        return self.patch_features(compressed).mean(dim=2)  # (B, Tt, D)
 
     def forward(self, x, video_lengths=None):
         pooled = self.pool_features(x, video_lengths)

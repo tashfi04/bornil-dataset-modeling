@@ -24,10 +24,12 @@ class TestViViTCTCConfig:
     num_epochs = 3
     warmup_epochs = 2
     metrics_interval = 1  # short run, so report metrics every epoch
+    # As in prod, so the test run exercises it
+    augment = True
 
     # Paths
-    csv_path = "/kaggle/input/bornil-bdsl-video-dataset/video_data.csv"
-    chunk_base_path = "/kaggle/input/bornil-bdsl-video-dataset"
+    csv_path = "/kaggle/input/datasets/tashfi04/bornil-bdsl-video-dataset/video_data.csv"
+    chunk_base_path = "/kaggle/input/datasets/tashfi04/bornil-bdsl-video-dataset"
 
     # Written outside the repo so re-cloning does not delete the checkpoints.
     # Kaggle still discards this when a session ends unless the version is saved.
@@ -45,7 +47,10 @@ class TestViViTCTCConfig:
     frame_size = (160, 160)
     num_frames = 80
     compressed_frames = 64
-    sampling_strategy = "strategic"
+    # How they are reduced: "pick" takes evenly spaced real frames, "average"
+    # blends neighbouring frames with a trainable conv
+    temporal_reduction = "pick"
+    sampling_strategy = "uniform"
     sampling_segments = 6
 
     gradient_checkpointing = True

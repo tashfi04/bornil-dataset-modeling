@@ -9,9 +9,12 @@ import numpy as np
 import pandas as pd
 from torch.utils.data import Dataset, DataLoader
 
-from src.utils.text_utils import text_to_int, load_bpe_tokenizer, text_to_bpe_ids, normalize_text
-from src.utils.frame_cache import cache_path, read_cached_frames
+from src.utils.text_utils import (text_to_int, load_bpe_tokenizer, text_to_bpe_ids,
+                                  normalize_text, TEXT_NORMALIZATION)
+from src.utils.frame_cache import cache_path, read_cached_frames, read_cache_info
+from src.utils.frame_fit import fit_frame, check_frame_fit, DEFAULT_FRAME_FIT, LEGACY_FRAME_FIT
 from src.utils.ctc_limits import ctc_time_steps, target_token_limit
+from src.utils.augmentation import augment_clip, check_augmentation
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -89,22 +92,35 @@ class BdSLDataset(Dataset):
         # being dropped, so training never silently proceeds on partial data
         self.strict = bool(getattr(config, 'strict_data', True))
 
+        # Only training clips are augmented; val and test stay as recorded
+        self.augment = mode == 'train' and bool(getattr(config, 'augment', False))
+        if self.augment:
+            check_augmentation(config)
+
         # Recordings cleared by scripts/validate_dataset.py. When present this is
         # the authoritative list and no further filtering happens at runtime.
         self.approved = self._load_approved_samples()
 
         # When set, frames come from the cache built by
         # scripts/preprocess_cache_frames.py instead of being decoded per epoch
+        self.frame_fit = check_frame_fit(getattr(config, 'frame_fit', DEFAULT_FRAME_FIT))
         self.cache_root = getattr(config, 'cached_frames_path', None) or None
         if self.cache_root is not None:
             logger.info(f"Reading frames from cache: {self.cache_root}")
+            self._check_cache_settings()
 
         self.valid_indices = self._build_valid_indices()
         self._apply_subset()
+        self._check_cache_complete()
 
         logger.info(f"Initialized {mode} dataset with {len(self.valid_indices)} valid samples (out of {len(self.df)})")
         logger.info(f"Using config: {self.config.model_type if hasattr(self.config, 'model_type') else 'base'}")
         logger.info(f"Tokenization type: {self.tokenization_type}")
+        if self.augment:
+            logger.info(
+                f"Augmenting {mode} clips: crop scale {config.augment_crop_scale}, "
+                f"ratio {config.augment_crop_ratio}, brightness +-{config.augment_brightness}, "
+                f"contrast +-{config.augment_contrast}, time warp {config.augment_time_warp}")
 
     def _apply_subset(self):
         """Restrict this split to a fixed random subset, if one is configured.
@@ -124,6 +140,43 @@ class BdSLDataset(Dataset):
             f"{self.mode}: restricted to a fixed subset of {size} samples "
             f"(remove {self.mode}_subset_size from the config for the full split)"
         )
+
+    def _check_cache_settings(self):
+        """Refuse a cache whose frames were fitted or sampled another way."""
+        info = read_cache_info(self.cache_root)
+        # A cache without the record predates it: stretched frames
+        built = {'fit': LEGACY_FRAME_FIT} if info is None else info
+        wanted = {'fit': self.frame_fit,
+                  'sampling': getattr(self.config, 'sampling_strategy', 'uniform')}
+        differing = {key: (built[key], value) for key, value in wanted.items()
+                     if key in built and built[key] != value}
+        if not differing:
+            return
+        details = ', '.join(f"{key}={recorded!r} (config has {current!r})"
+                            for key, (recorded, current) in differing.items())
+        message = (f"The frame cache at {self.cache_root} was built with {details}. "
+                   f"Rebuild it with scripts/preprocess_cache_frames.py, or change the "
+                   f"config to match.")
+        if self.strict:
+            raise RuntimeError(message)
+        logger.warning(message)
+
+    def _check_cache_complete(self):
+        """Fail at startup if the cache is missing clips, not midway through an epoch."""
+        if self.cache_root is None:
+            return
+        missing = [
+            self.df.iloc[idx]['recording'] for idx in self.valid_indices
+            if not os.path.exists(self._source_path(self.df.iloc[idx]))
+        ]
+        if missing:
+            message = (f"{self.mode}: {len(missing)} of {len(self.valid_indices)} clips "
+                       f"are missing from the cache at {self.cache_root} (first: "
+                       f"{missing[0]}). Build it with scripts/preprocess_cache_frames.py, "
+                       f"or unset cached_frames_path.")
+            if self.strict:
+                raise RuntimeError(message)
+            logger.warning(message)
 
     def _load_approved_samples(self):
         """Read the valid-sample list written by scripts/validate_dataset.py."""
@@ -149,11 +202,14 @@ class BdSLDataset(Dataset):
             'tokenization': getattr(self.config, 'tokenization_type', 'character'),
             'ctc_steps': ctc_time_steps(self.config),
             'token_limit': target_token_limit(self.config),
+            'text_normalization': TEXT_NORMALIZATION,
         }
+        # Lists written before the text normalization was versioned used version 1
+        recorded = {'text_normalization': 1, **payload}
         mismatched = {
-            key: (payload[key], current)
+            key: (recorded[key], current)
             for key, current in critical.items()
-            if key in payload and payload[key] != current
+            if key in recorded and recorded[key] != current
         }
         if mismatched:
             details = ', '.join(
@@ -226,8 +282,12 @@ class BdSLDataset(Dataset):
         else:  # Default character level tokenization
             text_seq = text_to_int(text_label, self.char_to_id)
 
+        video = torch.FloatTensor(video)
+        if self.augment:
+            video = augment_clip(video, self.config)
+
         return {
-            'video': torch.FloatTensor(video),
+            'video': video,
             # The reference for WER/CER. It must be the normalized text the target
             # ids were built from: NFKC splits য় ড় ঢ় into letter + nukta, so the
             # raw CSV text differs in code points from any correct prediction
@@ -274,7 +334,7 @@ class BdSLDataset(Dataset):
                     ret, frame = cap.read()
                     if not ret:
                         break
-                    frame = cv2.resize(frame, (self.config.frame_size[1], self.config.frame_size[0]))
+                    frame = fit_frame(frame, self.config.frame_size, self.frame_fit)
                     frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     frames.append(frame)
             finally:
@@ -371,6 +431,15 @@ def get_data_loaders(config):
 
     with open(split_file, 'r', encoding='utf-8') as f:
         split_mapping = json.load(f)
+
+    # A recording missing from the split file would silently belong to no split
+    unassigned = int((~df['recording'].isin(split_mapping.keys())).sum())
+    if unassigned:
+        message = (f"{unassigned} of {len(df)} recordings in {config.csv_path} are not "
+                   f"in {split_file}, so they would be left out of every split.")
+        if getattr(config, 'strict_data', True):
+            raise RuntimeError(message + " Regenerate the split or fix the CSV.")
+        logger.warning(message)
 
     # Split the data based on saved mapping
     train_df = df[df['recording'].isin([k for k, v in split_mapping.items() if v == 'train'])]

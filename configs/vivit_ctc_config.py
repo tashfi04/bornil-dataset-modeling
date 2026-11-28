@@ -23,6 +23,9 @@ class ViViTCTCConfig:
     gradient_accumulation_steps = 4  # 1 = no accumulation
     num_epochs = 100
     warmup_epochs = 10
+    # Every sentence is recorded once, so each sign is seen in very few clips.
+    # Varying framing, lighting and signing speed makes them harder to memorise.
+    augment = True
 
     # Video processing
     # 160px yields 3,200 ViViT tokens against 6,272 at 224px, with the same
@@ -31,7 +34,10 @@ class ViViTCTCConfig:
     frame_size = (224, 224)
     num_frames = 160        # frames read from each video
     compressed_frames = 64  # frames handed to ViViT after compression
-    sampling_strategy = "strategic"
+    # How they are reduced: "pick" takes evenly spaced real frames, "average"
+    # blends neighbouring frames with a trainable conv
+    temporal_reduction = "pick"
+    sampling_strategy = "uniform"
     sampling_segments = 6
 
     # Recompute activations instead of storing them; the trainable compressor
