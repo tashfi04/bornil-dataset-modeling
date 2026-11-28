@@ -174,7 +174,8 @@ def main():
     parser.add_argument('--config', choices=['overfit', 'test', 'prod', 'subset'],
                         default='overfit')
     parser.add_argument('--csv', default=None,
-                        help="Dataset CSV (defaults to the config's csv_path)")
+                        help="Dataset CSV (defaults to the config's csv_path). With "
+                             "--config overfit, the overfit check run on this subset CSV")
     parser.add_argument('--split', choices=['train', 'val'], default='train')
     parser.add_argument('--checkpoint', default=None,
                         help="Trained checkpoint (defaults to last_checkpoint.pth "
@@ -195,7 +196,10 @@ def main():
     args = parser.parse_args()
 
     if args.config == 'overfit':
-        from configs.overfit_vivit_ctc_config import config
+        from configs.overfit_vivit_ctc_config import config, use_subset_cache
+        if args.csv:
+            # The subset's frame cache, 224 pixels and its own checkpoints
+            use_subset_cache(config, args.csv)
     elif args.config == 'test':
         from configs.test_vivit_ctc_config import config
     elif args.config == 'subset':

@@ -29,6 +29,10 @@ Results sit with the model's other outputs, e.g. for the overfit config:
     outputs/vivit_ctc_overfit/training.log                   (training)
     outputs/vivit_ctc_overfit/evaluation/<split>_<checkpoint name>[_beam[_lm]].json
     outputs/vivit_ctc_overfit/evaluate.log
+
+With --config overfit, --csv selects the overfit check run on that subset CSV
+(scripts/overfit_vivit_ctc.py --csv): the subset's frame cache, 224 pixels and
+outputs/vivit_ctc_overfit_subset.
 """
 import os
 import sys
@@ -153,7 +157,8 @@ def main():
                         default='prod',
                         help="Which config variant the checkpoint was trained with")
     parser.add_argument('--csv', default=None,
-                        help="Dataset CSV (defaults to the config's csv_path)")
+                        help="Dataset CSV (defaults to the config's csv_path). With "
+                             "--config overfit, the overfit check run on this subset CSV")
     parser.add_argument('--no-cache', action='store_true',
                         help="Decode the videos instead of reading the frame cache")
     parser.add_argument('--frozen-backbone', action='store_true',
@@ -201,7 +206,9 @@ def main():
         if args.config == 'test':
             from configs.test_vivit_ctc_config import config
         elif args.config == 'overfit':
-            from configs.overfit_vivit_ctc_config import config
+            from configs.overfit_vivit_ctc_config import config, use_subset_cache
+            if args.csv:
+                use_subset_cache(config, args.csv)
         elif args.config == 'subset':
             from configs.subset_vivit_ctc_config import config, use_frozen_backbone
             if args.frozen_backbone:
