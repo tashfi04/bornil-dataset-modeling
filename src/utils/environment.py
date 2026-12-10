@@ -17,6 +17,12 @@ package. A data-preparation script checks only Python and the packages that can
 change what it writes (check_environment(packages=...)), so it also runs on
 Kaggle's CPU image, which lacks the CUDA packages. A script whose output is
 only printed or looked at does not check at all.
+
+A data-preparation script can also need packages the training image does not
+have, such as the pose models behind scripts/extract_keypoints.py. Those are
+pinned by the script itself (check_environment(extra=...)) and stay out of the
+lock, so training sessions never have to install them. Run such a script in a
+session of its own: once they are installed, the full check refuses to train.
 """
 import os
 import re
@@ -127,7 +133,7 @@ def _listed(lines):
     return "\n  " + "\n  ".join(shown)
 
 
-def check_environment(packages=None):
+def check_environment(packages=None, extra=None):
     """Raise unless Python and the installed packages match the lock.
 
     By default every installed package must match. A data-preparation script
@@ -135,6 +141,9 @@ def check_environment(packages=None):
     versions can change what it writes, and then only those and Python are
     checked. () checks Python alone, for a script that uses only the standard
     library and this repository.
+
+    `extra` maps packages that are not in the lock to the exact version the
+    script needs. It applies only with `packages`.
 
     Returns what a checkpoint records about the environment.
     """
@@ -163,9 +172,17 @@ def check_environment(packages=None):
         problems.append(f"python {python} (expected {PYTHON_VERSION})")
     installed = installed_packages()
     if packages is None:
+        if extra:
+            raise ValueError("extra packages can only be checked with packages=...")
         problems += _differences(locked, installed, "the lock")
     else:
         problems += _scoped_differences(locked, installed, packages)
+        for name, want in (extra or {}).items():
+            have = installed.get(_canonical(name))
+            if have is None:
+                problems.append(f"{name} {want} is not installed")
+            elif have != want:
+                problems.append(f"{name} {have} (this script needs {want})")
 
     if problems:
         scope = ("The installed packages do not match" if packages is None
