@@ -11,14 +11,18 @@ src/utils/keypoints.py.
 Run it in a GPU session of its own. Its two packages are not in the training
 environment, and once they are installed, training scripts refuse to start:
 
-    pip install onnxruntime-gpu==1.26.0 -c environment_lock.txt
+    pip install onnxruntime-gpu==1.26.0
     pip install rtmlib==0.0.16 --no-deps
 
 onnxruntime-gpu 1.26.0 is the last release built for CUDA 12, and it uses the
 CUDA libraries already installed for torch. rtmlib goes in with --no-deps
 because it would otherwise pull in the CPU build of onnxruntime, which
-conflicts with the GPU build. On a CPU session the same packages work with
---device cpu, but the default model is then far too slow for the full dataset.
+conflicts with the GPU build. No -c environment_lock.txt: on a Kaggle image
+newer than the lock it would downgrade protobuf and break unrelated packages,
+and on the locked image it changes nothing. Either way the script checks what
+its output depends on: numpy and OpenCV against the lock, and these two
+against their pins. On a CPU session the same packages work with --device
+cpu, but the default model is then far too slow for the full dataset.
 
 Start with a dry run on a random sample. It writes nothing, and reports the
 time per clip, the projected time and size for the whole CSV, how confidently
@@ -46,6 +50,7 @@ import subprocess
 import multiprocessing
 from importlib import metadata
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 
 import cv2
 import numpy as np
@@ -132,10 +137,10 @@ def build_models(det_path, det_size, pose_path, pose_size, device, gpu_id, threa
                                             providers=providers)
         active = tool.session.get_providers()[0]
         if device == 'cuda' and active != 'CUDAExecutionProvider':
-            raise RuntimeError(f"onnxruntime could not use the GPU (it fell back to "
-                               f"{active}). Check that onnxruntime-gpu "
-                               f"{EXTRA_PACKAGES['onnxruntime-gpu']} is installed and "
-                               f"the CPU build of onnxruntime is not.")
+            raise RuntimeError(f"onnxruntime could not use GPU {gpu_id} and fell back to "
+                               f"{active}; its own error is printed above. Check that "
+                               f"onnxruntime-gpu {EXTRA_PACKAGES['onnxruntime-gpu']} is "
+                               f"installed and the CPU build of onnxruntime is not.")
     return det, pose
 
 
@@ -451,16 +456,24 @@ def main():
         print("Nothing to do.")
         return
 
+    # Workers start as fresh processes rather than copies of this one. Loading
+    # the config ran torch.cuda.is_available(), which starts CUDA here, and a
+    # copied process cannot use CUDA ("CUDA failure 3: initialization error").
+    context = multiprocessing.get_context('spawn')
+    counter = context.Value('i', 0)
     results, failures = [], []
-    counter = multiprocessing.Value('i', 0)
     started = time.time()
-    with ProcessPoolExecutor(max_workers=args.workers, initializer=init_worker,
-                             initargs=(counter, n_gpus, *model_args, args.device,
-                                       args.threads)) as pool:
-        futures = [pool.submit(process_one, task) for task in tasks]
-        for future in tqdm(as_completed(futures), total=len(futures), desc="Keypoints"):
-            result = future.result()
-            (results if result['ok'] else failures).append(result)
+    try:
+        with ProcessPoolExecutor(max_workers=args.workers, mp_context=context,
+                                 initializer=init_worker,
+                                 initargs=(counter, n_gpus, *model_args, args.device,
+                                           args.threads)) as pool:
+            futures = [pool.submit(process_one, task) for task in tasks]
+            for future in tqdm(as_completed(futures), total=len(futures), desc="Keypoints"):
+                result = future.result()
+                (results if result['ok'] else failures).append(result)
+    except BrokenProcessPool:
+        sys.exit("\nThe worker processes failed to start; their errors are printed above.")
     elapsed = time.time() - started
 
     if not results:
