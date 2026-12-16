@@ -96,6 +96,14 @@ HAND_VISIBLE = 0.5
 # In a dry run, every this many frames is also scored with BGR input
 COLOUR_CHECK_EVERY = 10
 
+# The dataset as Kaggle mounts it: the CSV and the chunks/ folders of videos
+DEFAULT_VIDEOS = "/kaggle/input/datasets/tashfi04/bornil-bdsl-video-dataset"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Frame counts from scripts/scan_videos.py, for the projection
+VIDEO_STATS = os.path.join(REPO_ROOT, 'data', 'video_stats.json')
+# Picks the dry run's sample, as the configs' random_seed does elsewhere
+SAMPLE_SEED = 42
+
 _DET = None
 _POSE = None
 
@@ -174,6 +182,8 @@ def part_means(scores):
 def extract_clip(video_path, det, pose, det_every, score_scale, colour_check=False):
     """Keypoints for every frame of one video, plus timing and detection counts."""
     cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open {video_path}")
     keypoints, scores = [], []
     timing = {'decode': 0.0, 'detect': 0.0, 'pose': 0.0}
     counts = {'detector_runs': 0, 'detector_missed': 0, 'several_people': 0}
@@ -355,10 +365,11 @@ def report(results, failures, elapsed, workers, total_frames, total_clips, dry_r
 
 def main():
     parser = argparse.ArgumentParser(description="Extract whole-body keypoints with RTMW")
-    parser.add_argument('--config', choices=['prod', 'test', 'subset'], default='prod',
-                        help="ViViT config whose CSV and video paths to use")
+    parser.add_argument('--videos', default=DEFAULT_VIDEOS,
+                        help="Folder holding the dataset's chunks/ folders")
     parser.add_argument('--csv', default=None,
-                        help="Dataset CSV (defaults to the config's csv_path)")
+                        help="Dataset CSV, such as a subset (defaults to video_data.csv "
+                             "in --videos)")
     parser.add_argument('--out', default=None,
                         help="Keypoint root directory (required unless --dry-run)")
     parser.add_argument('--mode', choices=MODES, default='performance',
@@ -399,14 +410,7 @@ def main():
     if args.device == 'cuda' and not n_gpus:
         sys.exit("No GPU found. Use a GPU session, or --device cpu.")
 
-    if args.config == 'test':
-        from configs.test_vivit_ctc_config import config
-    elif args.config == 'subset':
-        from configs.subset_vivit_ctc_config import config
-    else:
-        from configs.vivit_ctc_config import config
-    if args.csv:
-        config.csv_path = args.csv
+    csv_path = args.csv or os.path.join(args.videos, 'video_data.csv')
 
     info, model_args = prepare_models(args.mode)
     info['det_every'] = args.det_every
@@ -420,19 +424,17 @@ def main():
                      f"but this run would use\n{json.dumps(info, indent=2)}\n"
                      f"Delete it, or pass another --out.")
 
-    df = pd.read_csv(config.csv_path)
+    df = pd.read_csv(csv_path)
     print(f"Dataset rows: {len(df)}")
     rows = df.iloc[:args.limit] if args.limit else df
     if args.dry_run:
         n = min(args.sample, len(rows))
-        rows = rows.sample(n=n, random_state=config.random_seed)
+        rows = rows.sample(n=n, random_state=SAMPLE_SEED)
         print(f"DRY RUN on {n} randomly sampled clips - nothing will be written")
 
-    # Frame counts from scripts/scan_videos.py, for the projection
-    stats_path = getattr(config, 'video_stats_path', None)
     known = {}
-    if stats_path and os.path.exists(stats_path):
-        with open(stats_path, 'r', encoding='utf-8') as f:
+    if os.path.exists(VIDEO_STATS):
+        with open(VIDEO_STATS, 'r', encoding='utf-8') as f:
             known = json.load(f).get('frames', {})
 
     where = f"{n_gpus} GPU(s)" if args.device == 'cuda' else "CPU"
@@ -444,7 +446,7 @@ def main():
 
     tasks, skipped = [], 0
     for _, row in rows.iterrows():
-        video_path = os.path.join(config.chunk_base_path, row['chunk_path'], row['recording'])
+        video_path = os.path.join(args.videos, row['chunk_path'], row['recording'])
         out_path = keypoint_path(args.out, row['chunk_path'], row['recording']) if args.out else None
         if not args.dry_run and not args.overwrite and os.path.exists(out_path):
             skipped += 1
@@ -455,10 +457,16 @@ def main():
     if not tasks:
         print("Nothing to do.")
         return
+    # A wrong --videos would otherwise fail clip by clip, after the models load
+    missing = [task[0] for task in tasks if not os.path.exists(task[0])]
+    if missing:
+        sys.exit(f"{len(missing)} of {len(tasks)} videos are not where the CSV says, "
+                 f"for example {missing[0]}. Check --videos.")
 
-    # Workers start as fresh processes rather than copies of this one. Loading
-    # the config ran torch.cuda.is_available(), which starts CUDA here, and a
-    # copied process cannot use CUDA ("CUDA failure 3: initialization error").
+    # Workers start as fresh processes rather than copies of this one. If
+    # anything in this process has started CUDA (importing a project config
+    # does, through torch.cuda.is_available()), a copied process cannot use
+    # it: "CUDA failure 3: initialization error".
     context = multiprocessing.get_context('spawn')
     counter = context.Value('i', 0)
     results, failures = [], []
