@@ -411,6 +411,22 @@ def main():
         sys.exit("No GPU found. Use a GPU session, or --device cpu.")
 
     csv_path = args.csv or os.path.join(args.videos, 'video_data.csv')
+    df = pd.read_csv(csv_path)
+    print(f"Dataset rows: {len(df)}")
+    rows = df.iloc[:args.limit] if args.limit else df
+    if args.dry_run:
+        n = min(args.sample, len(rows))
+        rows = rows.sample(n=n, random_state=SAMPLE_SEED)
+        print(f"DRY RUN on {n} randomly sampled clips - nothing will be written")
+
+    clips = [(os.path.join(args.videos, row['chunk_path'], row['recording']),
+              keypoint_path(args.out, row['chunk_path'], row['recording']) if args.out else None)
+             for _, row in rows.iterrows()]
+    # Checked before the models download, so a wrong --videos fails at once
+    missing = [video for video, _ in clips if not os.path.exists(video)]
+    if missing:
+        sys.exit(f"{len(missing)} of {len(clips)} videos are not where the CSV says, "
+                 f"for example {missing[0]}. Check --videos.")
 
     info, model_args = prepare_models(args.mode)
     info['det_every'] = args.det_every
@@ -423,14 +439,6 @@ def main():
             sys.exit(f"{args.out} was extracted with\n{json.dumps(existing, indent=2)}\n"
                      f"but this run would use\n{json.dumps(info, indent=2)}\n"
                      f"Delete it, or pass another --out.")
-
-    df = pd.read_csv(csv_path)
-    print(f"Dataset rows: {len(df)}")
-    rows = df.iloc[:args.limit] if args.limit else df
-    if args.dry_run:
-        n = min(args.sample, len(rows))
-        rows = rows.sample(n=n, random_state=SAMPLE_SEED)
-        print(f"DRY RUN on {n} randomly sampled clips - nothing will be written")
 
     known = {}
     if os.path.exists(VIDEO_STATS):
@@ -445,9 +453,7 @@ def main():
         write_info(args.out, info)
 
     tasks, skipped = [], 0
-    for _, row in rows.iterrows():
-        video_path = os.path.join(args.videos, row['chunk_path'], row['recording'])
-        out_path = keypoint_path(args.out, row['chunk_path'], row['recording']) if args.out else None
+    for video_path, out_path in clips:
         if not args.dry_run and not args.overwrite and os.path.exists(out_path):
             skipped += 1
             continue
@@ -457,11 +463,6 @@ def main():
     if not tasks:
         print("Nothing to do.")
         return
-    # A wrong --videos would otherwise fail clip by clip, after the models load
-    missing = [task[0] for task in tasks if not os.path.exists(task[0])]
-    if missing:
-        sys.exit(f"{len(missing)} of {len(tasks)} videos are not where the CSV says, "
-                 f"for example {missing[0]}. Check --videos.")
 
     # Workers start as fresh processes rather than copies of this one. If
     # anything in this process has started CUDA (importing a project config
