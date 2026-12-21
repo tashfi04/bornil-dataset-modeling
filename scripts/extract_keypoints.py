@@ -60,8 +60,9 @@ from tqdm import tqdm
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.utils.environment import check_environment, OPENCV
-from src.utils.keypoints import (KEYPOINT_FORMAT, PARTS, encode_clip, keypoint_path,
-                                 read_info, write_clip, write_info)
+from src.utils.keypoints import (FOUND, HAND_VISIBLE, KEYPOINT_FORMAT, PARTS, UPPER_BODY,
+                                 encode_clip, keypoint_path, read_info, write_clip,
+                                 write_info)
 
 # Exact versions this script was written and checked against. They are not in
 # environment_lock.txt; see the module docstring.
@@ -78,21 +79,14 @@ MODES = ('lightweight', 'balanced', 'performance')
 # part). Thresholds are given on the 0..1 scale and multiplied by this.
 SCORE_SCALE = {'lightweight': 1.0, 'balanced': 1.0, 'performance': 6.0}
 
-# A keypoint counts as found at this score, for following the signer between
-# detections and for the summary. Points that are mostly out of frame (hips
-# to ankles) score a median 0.25 on the 0..1 scale; visible upper-body points
-# 0.86.
-FOUND = 0.3
 # Fewer confident points than this and the box is kept as it was
 MIN_POINTS_FOR_BOX = 10
 # How far the box around the keypoints is widened, as rtmlib's own tracker does
 BOX_EXPANSION = 1.25
-# Points summarised in the report. COCO body points 0-10 are the face points,
-# shoulders, elbows and wrists; hips, knees and ankles are mostly out of frame.
-REPORT_PARTS = {'upper_body': slice(0, 11), 'face': PARTS['face'],
+# Points summarised in the report. A point counts as found from FOUND, and a
+# hand as visible from HAND_VISIBLE (both in src/utils/keypoints.py).
+REPORT_PARTS = {'upper_body': UPPER_BODY, 'face': PARTS['face'],
                 'left_hand': PARTS['left_hand'], 'right_hand': PARTS['right_hand']}
-# A hand counts as visible in a frame when its mean score reaches this
-HAND_VISIBLE = 0.5
 # In a dry run, every this many frames is also scored with BGR input
 COLOUR_CHECK_EVERY = 10
 

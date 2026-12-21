@@ -41,6 +41,23 @@ LEFT_HAND = slice(91, 112)
 RIGHT_HAND = slice(112, 133)
 PARTS = {'body': BODY, 'feet': FEET, 'face': FACE,
          'left_hand': LEFT_HAND, 'right_hand': RIGHT_HAND}
+# Body points 0-10 are nose, eyes, ears, shoulders, elbows and wrists. Hips,
+# knees and ankles (11-16) are mostly out of frame in these recordings.
+UPPER_BODY = slice(0, 11)
+
+# Single body points used to place the hands
+LEFT_SHOULDER, RIGHT_SHOULDER = 5, 6
+LEFT_WRIST, RIGHT_WRIST = 9, 10
+# The hand model's own wrist point is the first point of each hand
+LEFT_HAND_ROOT, RIGHT_HAND_ROOT = LEFT_HAND.start, RIGHT_HAND.start
+
+# Score thresholds on the 0..1 scale (stored scores divided by score_scale).
+# A point counts as found from FOUND: points mostly out of frame (hips to
+# ankles) score a median 0.25, visible upper-body points 0.86. A hand counts
+# as visible in a frame when the mean score of its 21 points reaches
+# HAND_VISIBLE.
+FOUND = 0.3
+HAND_VISIBLE = 0.5
 
 
 def keypoint_path(root, chunk_path, recording):
